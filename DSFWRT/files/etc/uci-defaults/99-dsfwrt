@@ -1,0 +1,24 @@
+#!/bin/sh
+# This runs on new installations; restored configurations take precedence.
+uci -q batch <<'EOF'
+set system.@system[0].hostname='DsfWrt'
+set system.@system[0].timezone='CST-8'
+set system.@system[0].zonename='Asia/Shanghai'
+set luci.main.lang='zh_cn'
+EOF
+if [ "$(uci -q get network.lan.ipaddr)" = '192.168.1.1' ]; then
+    uci set network.lan.ipaddr='192.168.8.1'
+    uci set network.lan.netmask='255.255.255.0'
+    uci set network.lan.device='br-lan'
+    uci -q delete network.@device[0].ports
+    uci add_list network.@device[0].ports='eth1'
+    uci add_list network.@device[0].ports='eth2'
+    uci add_list network.@device[0].ports='eth3'
+    uci set network.wan.device='eth0'
+    uci set network.wan.proto='dhcp'
+    uci set network.wan6.device='eth0'
+fi
+uci commit system
+uci commit luci
+uci commit network
+exit 0

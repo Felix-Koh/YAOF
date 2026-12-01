@@ -1,0 +1,124 @@
+name: DsfWrt-N150-Honk
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/dsfwrt-n150-honk]
+    paths: [DSFWRT/**, .github/workflows/DsfWrt-N150-Honk.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dsfwrt-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  firmware:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      BUILD_ROOT: /mnt/dsfwrt-build
+      CARGO_BUILD_JOBS: 2
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare an isolated Linux build host
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends build-essential clang llvm \
+            libclang-dev libelf-dev libbpf-dev dwarves bison flex gawk gettext \
+            libncurses-dev libssl-dev python3 python3-setuptools python3-pip \
+            rsync unzip zlib1g-dev zstd file wget curl git cmake ninja-build \
+            swig libpython3-dev pkg-config subversion qemu-system-x86 ovmf \
+            genisoimage xorriso
+          sudo mkdir -p "$BUILD_ROOT"
+          sudo chown "$USER:$USER" "$BUILD_ROOT"
+          df -h / /mnt
+      - name: Resolve pinned sources and all configuration dependencies
+        run: bash DSFWRT/prepare.sh "$BUILD_ROOT"
+      - name: Install Honk's pinned Rust and BPF tools
+        run: |
+          cd "$BUILD_ROOT/source/package/dsfwrt/honk/src"
+          stable=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          nightly=$(sed -n 's/^channel = "\(.*\)"/\1/p' crates/honk-ebpf/rust-toolchain.toml)
+          rustup toolchain install "$stable" --profile minimal --target x86_64-unknown-linux-musl
+          rustup toolchain install "$nightly" --profile minimal --component rust-src,llvm-tools
+          source .github/ci/pins.env
+          curl -fL --retry 4 -o "$RUNNER_TEMP/bpf-linker.tar.zst" \
+            "https://github.com/aya-rs/bpf-linker/releases/download/v${BPF_LINKER_VERSION}/bpf-linker-x86_64-unknown-linux-musl.tar.zst"
+          echo "$BPF_LINKER_SHA256  $RUNNER_TEMP/bpf-linker.tar.zst" | sha256sum -c -
+          tar --zstd -xf "$RUNNER_TEMP/bpf-linker.tar.zst" -C "$HOME/.cargo/bin"
+          "$HOME/.cargo/bin/bpf-linker" --version
+      - name: Download selected sources with checksums
+        run: |
+          cd "$BUILD_ROOT/source"
+          make download -j8 V=s > "$BUILD_ROOT/download.log" 2>&1 || {
+            tail -120 "$BUILD_ROOT/download.log"; exit 1;
+          }
+      - name: Compile host tools and the C/C++ cross toolchain
+        run: |
+          cd "$BUILD_ROOT/source"
+          make tools/install -j4 V=s > "$BUILD_ROOT/tools.log" 2>&1 || {
+            tail -160 "$BUILD_ROOT/tools.log"; exit 1;
+          }
+          make toolchain/install -j4 V=s > "$BUILD_ROOT/toolchain.log" 2>&1 || {
+            tail -160 "$BUILD_ROOT/toolchain.log"; exit 1;
+          }
+      - name: Compile the custom kernel and validate its actual configuration
+        run: |
+          cd "$BUILD_ROOT/source"
+          make target/linux/compile -j4 V=s > "$BUILD_ROOT/kernel.log" 2>&1 || {
+            tail -160 "$BUILD_ROOT/kernel.log"; exit 1;
+          }
+          kernel_config=$(find build_dir/target-*/linux-x86_64/linux-6.12.* -maxdepth 1 -name .config)
+          test -f "$kernel_config"
+          python3 "$GITHUB_WORKSPACE/DSFWRT/verify-config.py" "$kernel_config" --kernel | tee "$BUILD_ROOT/kernel-validation.json"
+          cp "$kernel_config" "$BUILD_ROOT/kernel.config"
+      - name: Compile applications, matching kernel modules and disk images
+        run: |
+          source DSFWRT/pins.env
+          export HONK_VERSION HONK_GIT_TAG
+          cd "$BUILD_ROOT/source"
+          make -j3 V=s > "$BUILD_ROOT/firmware.log" 2>&1 || {
+            tail -200 "$BUILD_ROOT/firmware.log"; exit 1;
+          }
+      - name: Collect firmware and matching packages
+        run: |
+          mkdir -p "$BUILD_ROOT/output/images" "$BUILD_ROOT/output/packages"
+          find "$BUILD_ROOT/source/bin/targets/x86/64" -maxdepth 1 -type f -exec cp -t "$BUILD_ROOT/output/images/" {} +
+          cp -a "$BUILD_ROOT/source/bin/targets/x86/64/packages" "$BUILD_ROOT/output/packages/kernel"
+          cp -a "$BUILD_ROOT/source/bin/packages" "$BUILD_ROOT/output/packages/userspace"
+          cp DSFWRT/{README.md,pins.env,feeds.conf,config.seed} "$BUILD_ROOT/output/"
+          cp "$BUILD_ROOT/"{build.config,effective.seed,kernel.config,kernel-validation.json} "$BUILD_ROOT/output/"
+          git -C "$BUILD_ROOT/source" rev-parse HEAD > "$BUILD_ROOT/output/source-commit.txt"
+          mkdir -p "$BUILD_ROOT/output/public-keys"
+          for key in "$BUILD_ROOT/source/"key-build*; do
+            if openssl pkey -pubin -in "$key" -noout >/dev/null 2>&1; then
+              cp "$key" "$BUILD_ROOT/output/public-keys/"
+            fi
+          done
+          python3 DSFWRT/verify-images.py "$BUILD_ROOT/output"
+      - name: Boot UEFI firmware and exercise actual Honk UDP tracking
+        run: python3 DSFWRT/boot-check.py "$BUILD_ROOT/output"
+      - name: Upload verified firmware and package artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: DsfWrt-N150-Honk-${{ github.run_id }}
+          path: ${{ env.BUILD_ROOT }}/output/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: DsfWrt-build-diagnostics-${{ github.run_id }}
+          path: |
+            ${{ env.BUILD_ROOT }}/*.log
+            ${{ env.BUILD_ROOT }}/*.config
+            ${{ env.BUILD_ROOT }}/*.seed
+            ${{ env.BUILD_ROOT }}/*validation.json
+            ${{ env.BUILD_ROOT }}/output/boot-*.log
+            ${{ env.BUILD_ROOT }}/output/*validation.json
+          if-no-files-found: ignore
+          retention-days: 14

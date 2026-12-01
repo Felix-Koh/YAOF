@@ -1,0 +1,21 @@
+#!/bin/sh
+# Read-only health check. This does not reload services or alter tracing state.
+failed=0
+check() {
+    name=$1
+    shift
+    if "$@"; then printf 'PASS %s\n' "$name"; else printf 'FAIL %s\n' "$name"; failed=1; fi
+}
+check kernel-btf test -s /sys/kernel/btf/vmlinux
+check config-function-tracer sh -c 'zcat /proc/config.gz | grep -qx CONFIG_FUNCTION_TRACER=y'
+check config-dynamic-ftrace sh -c 'zcat /proc/config.gz | grep -qx CONFIG_DYNAMIC_FTRACE=y'
+check config-bpf-trampoline sh -c 'zcat /proc/config.gz | grep -qx CONFIG_BPF_TRAMPOLINE=y'
+check honk-binary /usr/bin/honk-core --version
+check firewall sh -c 'fw4 check >/dev/null 2>&1'
+check dns /etc/init.d/dnsmasq running
+check web /etc/init.d/uhttpd running
+check honk-preserved grep -qx /etc/honk/ /lib/upgrade/keep.d/honk
+if /etc/init.d/honk running >/dev/null 2>&1; then
+    check honk-udp-hooks sh -c 'bpftool prog show 2>/dev/null | grep -q honk_udp_receiv'
+fi
+exit "$failed"
